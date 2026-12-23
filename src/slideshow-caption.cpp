@@ -47,6 +47,7 @@ struct Options {
 };
 
 using Source = std::unique_ptr<obs_source_t, decltype(&obs_source_release)>;
+using WeakSource = std::unique_ptr<obs_weak_source_t, decltype(&obs_weak_source_release)>;
 using SceneItem = std::unique_ptr<obs_sceneitem_t, decltype(&obs_sceneitem_release)>;
 using Data = std::unique_ptr<obs_data_t, decltype(&obs_data_release)>;
 using DataArray = std::unique_ptr<obs_data_array_t, decltype(&obs_data_array_release)>;
@@ -109,7 +110,8 @@ struct Filter {
 	}
 
 	obs_source_t *source;
-	Source slideshow{nullptr, obs_source_release};
+	// Weak, so OBS can destroy a slideshow the user deletes.
+	WeakSource slideshow{nullptr, obs_weak_source_release};
 	std::string linked_uuid;
 	std::mutex mailbox;
 	std::condition_variable wakeup;
@@ -186,13 +188,22 @@ void slide_changed(void *opaque, calldata_t *data)
 	request_caption(filter);
 }
 
+// Empty once OBS has removed or destroyed the slideshow.
+Source linked_slideshow(Filter &filter)
+{
+	Source slideshow(obs_weak_source_get_source(filter.slideshow.get()), obs_source_release);
+	if (slideshow && obs_source_removed(slideshow.get()))
+		slideshow.reset();
+	return slideshow;
+}
+
 void disconnect(Filter &filter)
 {
-	if (filter.slideshow) {
-		signal_handler_disconnect(obs_source_get_signal_handler(filter.slideshow.get()), "slide_changed", slide_changed,
+	// A removed slideshow can still be alive and sending signals, so do not use linked_slideshow here.
+	if (Source slideshow{obs_weak_source_get_source(filter.slideshow.get()), obs_source_release})
+		signal_handler_disconnect(obs_source_get_signal_handler(slideshow.get()), "slide_changed", slide_changed,
 					  &filter);
-		filter.slideshow.reset();
-	}
+	filter.slideshow.reset();
 }
 
 Source text_parent(Filter &filter)
@@ -294,6 +305,20 @@ SwipeLimits swipe_limits(Filter &filter)
 	return {std::min(first, last), std::max(first, last), true};
 }
 
+// The point across the text that stays still when its width changes: 0 is the left edge, 1 the right.
+float text_anchor(Filter &filter)
+{
+	const auto item = std::atomic_load(&filter.swipe_item);
+	if (!item || !obs_sceneitem_get_scene(item.get()))
+		return 0.0f;
+	const auto align = obs_sceneitem_get_bounds_type(item.get()) == OBS_BOUNDS_NONE
+				   ? obs_sceneitem_get_alignment(item.get())
+				   : obs_sceneitem_get_bounds_alignment(item.get());
+	if (align & OBS_ALIGN_LEFT)
+		return 0.0f;
+	return align & OBS_ALIGN_RIGHT ? 1.0f : 0.5f;
+}
+
 float transition_seconds(obs_sceneitem_t *item, bool show, uint32_t matched_ms)
 {
 	if (!obs_sceneitem_get_transition(item, show))
@@ -385,8 +410,9 @@ void animate(Filter &filter, obs_source_t *parent, std::string caption)
 	filter.out = filter.in = 0.0f;
 	Visual slideshow_style = Visual::Cut;
 	uint32_t slideshow_ms = 0;
-	if (filter.slideshow) {
-		Data settings(obs_source_get_settings(filter.slideshow.get()), obs_data_release);
+	const auto slideshow = linked_slideshow(filter);
+	if (slideshow) {
+		Data settings(obs_source_get_settings(slideshow.get()), obs_data_release);
 		const std::string_view style = obs_data_get_string(settings.get(), "transition");
 		if (style == "fade")
 			slideshow_style = Visual::Fade;
@@ -398,7 +424,7 @@ void animate(Filter &filter, obs_source_t *parent, std::string caption)
 			slideshow_ms = static_cast<uint32_t>(std::max<int64_t>(0, obs_data_get_int(settings.get(), "transition_speed")));
 	}
 	const auto transition = filter.current.transition;
-	const bool match_duration = filter.current.match_duration && filter.slideshow;
+	const bool match_duration = filter.current.match_duration && slideshow;
 	const Visual visual = transition == Transition::MatchStyle ? slideshow_style
 			    : transition == Transition::Fade ? Visual::Fade : Visual::Cut;
 	filter.visual = visual;
@@ -412,7 +438,7 @@ void animate(Filter &filter, obs_source_t *parent, std::string caption)
 		filter.stage = Stage::Capture;
 		filter.slideshow_transition.reset();
 		if (match_duration && !filter.preview_original) {
-			obs_source_enum_active_sources(filter.slideshow.get(), [](obs_source_t *, obs_source_t *child, void *data) {
+			obs_source_enum_active_sources(slideshow.get(), [](obs_source_t *, obs_source_t *child, void *data) {
 				auto &found = *static_cast<Source *>(data);
 				if (!found && obs_source_get_type(child) == OBS_SOURCE_TYPE_TRANSITION)
 					found.reset(obs_source_get_ref(child));
@@ -530,8 +556,7 @@ void tick(void *opaque, float seconds)
 			write_text(parent.get(), *filter.preview_original);
 		filter.preview_original.reset();
 	}
-	if (filter.linked_uuid != filter.current.slideshow ||
-	    (filter.slideshow && obs_source_removed(filter.slideshow.get()))) {
+	if (filter.linked_uuid != filter.current.slideshow || (filter.slideshow && !linked_slideshow(filter))) {
 		const bool had_slideshow = static_cast<bool>(filter.slideshow);
 		disconnect(filter);
 		filter.linked_uuid = filter.current.slideshow;
@@ -557,9 +582,9 @@ void tick(void *opaque, float seconds)
 	if (!filter.slideshow && !filter.linked_uuid.empty()) {
 		Source source(obs_get_source_by_uuid(filter.linked_uuid.c_str()), obs_source_release);
 		if (source && is_slideshow(source.get()) && !obs_source_removed(source.get())) {
-			filter.slideshow = std::move(source);
-			signal_handler_connect(obs_source_get_signal_handler(filter.slideshow.get()), "slide_changed",
-					       slide_changed, &filter);
+			filter.slideshow.reset(obs_source_get_weak_source(source.get()));
+			signal_handler_connect(obs_source_get_signal_handler(source.get()), "slide_changed", slide_changed,
+					       &filter);
 		}
 	}
 	if (reading && reading->revision == revision)
@@ -696,12 +721,12 @@ bool render_blend(Filter &filter, float progress, uint32_t width, uint32_t heigh
 	const auto old_span = old.right - old.left;
 	const float fit = static_cast<float>(width) / gs_texture_get_width(texture);
 	const float ratio = bounded ? old_span / span : fit;
-	const float offset = bounded ? old.left - limits.left * ratio : (1.0f - fit) / 2.0f;
+	const float offset = bounded ? old.left - limits.left * ratio : (1.0f - fit) * text_anchor(filter);
 	const float text_left = std::min(0.0f, -offset / ratio);
 	const float text_right = std::max(1.0f, (1.0f - offset) / ratio);
 	const bool use_box = bounded && (style == Visual::Slide || (style == Visual::Swipe && filter.swipe_text_box));
-	const float motion_left = use_box ? limits.left : (style == Visual::Swipe ? text_left : 0.0f);
-	const float motion_right = use_box ? limits.right : (style == Visual::Swipe ? text_right : 1.0f);
+	const float motion_left = use_box ? limits.left : text_left;
+	const float motion_right = use_box ? limits.right : text_right;
 	const float left = std::min(text_left, motion_left);
 	const float right = std::max(text_right, motion_right);
 	auto *effect = filter.effect;
