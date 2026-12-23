@@ -2,7 +2,6 @@ uniform float4x4 ViewProj;
 uniform texture2d image;
 uniform float opacity;
 uniform int style;
-uniform bool incoming;
 uniform float swipe_left;
 uniform float swipe_right;
 uniform texture2d outgoing_image;
@@ -34,18 +33,7 @@ VertInOut VSCaption(VertInOut vert_in)
 
 float4 PSCaption(VertInOut vert_in) : TARGET
 {
-	float2 uv = vert_in.uv;
-	if (style == 2 && opacity < 1.0) {
-		float edge = lerp(swipe_left, swipe_right, incoming ? 1.0 - opacity : opacity);
-		if (opacity <= 0.0 || (incoming && uv.x < edge) || (!incoming && uv.x >= edge))
-			return float4(0.0, 0.0, 0.0, 0.0);
-	}
-	if (style == 3)
-		uv.x += (incoming ? -1.0 : 1.0) * (1.0 - opacity);
-	if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0)
-		return float4(0.0, 0.0, 0.0, 0.0);
-	float4 rgba = image.Sample(caption_sampler, uv);
-	return style == 1 ? rgba * opacity : rgba;
+	return image.Sample(caption_sampler, vert_in.uv) * opacity;
 }
 
 VertInOut VSBlend(VertInOut vert_in)

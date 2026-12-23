@@ -8,7 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <sstream>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -18,14 +18,14 @@ namespace {
 
 using Fields = std::map<std::string, std::string>;
 
-std::string metadata_token(std::string_view name)
+std::string ascii_lower(std::string_view text)
 {
-	std::string token(name);
-	for (auto &ch : token) {
+	std::string result(text);
+	for (auto &ch : result) {
 		if (ch >= 'A' && ch <= 'Z')
 			ch = static_cast<char>(ch - 'A' + 'a');
 	}
-	return token;
+	return result;
 }
 
 std::string format_caption(std::string_view pattern, const Fields &fields, bool metadata = false)
@@ -40,7 +40,7 @@ std::string format_caption(std::string_view pattern, const Fields &fields, bool 
 		}
 		result += pattern.substr(0, open);
 		const auto name = pattern.substr(open + 1, close - open - 1);
-		const auto field = fields.find(metadata ? metadata_token(name) : std::string(name));
+		const auto field = fields.find(metadata ? ascii_lower(name) : std::string(name));
 		if (field != fields.end())
 			result += field->second;
 		pattern.remove_prefix(close + 1);
@@ -92,10 +92,12 @@ std::string indexed_caption(const std::filesystem::path &index, const std::files
 {
 	std::ifstream input(index, std::ios::binary);
 	const auto relative = image.lexically_normal().lexically_relative(index.parent_path().lexically_normal());
-	const auto path = relative.generic_u8string();
-	const auto filename = image.filename().u8string();
-	std::string line, path_match, name_match;
-	bool first = true, found_path = false, found_name = false, duplicate_path = false, duplicate_name = false;
+	// shortcut: only ASCII letters ignore case, use the Windows ordinal comparison if accented names need it.
+	const auto path = ascii_lower(relative.generic_u8string());
+	const auto filename = ascii_lower(image.filename().u8string());
+	std::string line;
+	std::optional<std::string> name_match;
+	bool first = true;
 	while (read_line(input, line)) {
 		if (first)
 			strip_bom(line);
@@ -103,18 +105,14 @@ std::string indexed_caption(const std::filesystem::path &index, const std::files
 		const auto delimiter = line.find('\t');
 		if (delimiter == line.npos)
 			continue;
-		const auto key = line.substr(0, delimiter);
-		if (key == path && key != filename) {
-			duplicate_path = found_path;
-			found_path = true;
-			path_match = line.substr(delimiter + 1);
-		} else if (key == filename) {
-			duplicate_name = found_name;
-			found_name = true;
+		auto key = ascii_lower(std::string_view(line).substr(0, delimiter));
+		std::replace(key.begin(), key.end(), '\\', '/');
+		if (key == path)
+			return line.substr(delimiter + 1);
+		if (key == filename && !name_match)
 			name_match = line.substr(delimiter + 1);
-		}
 	}
-	return found_path ? (duplicate_path ? "" : path_match) : (duplicate_name ? "" : name_match);
+	return name_match.value_or("");
 }
 
 std::string regex_caption(const CaptionConfig &config, const std::string &stem)
@@ -172,8 +170,16 @@ std::string metadata_value(Exiv2::Image &image, const std::string &tag)
 	}
 	if (tag.compare(0, 5, "Iptc.") == 0) {
 		const auto &data = image.iptcData();
-		const auto value = data.findKey(Exiv2::IptcKey(tag));
-		return value == data.end() ? std::string{} : value->toString();
+		// IPTC stores each keyword or author as its own entry.
+		std::string joined;
+		for (const auto &entry : data) {
+			if (entry.key() != tag)
+				continue;
+			if (!joined.empty())
+				joined += ", ";
+			joined += entry.toString();
+		}
+		return joined;
 	}
 	if (tag.compare(0, 4, "Xmp.") == 0) {
 		const auto &data = image.xmpData();
@@ -212,8 +218,10 @@ std::string metadata_caption(const CaptionConfig &config, const std::filesystem:
 		// Unicode Windows paths: read through the native API instead.
 		std::ifstream input(path, std::ios::binary | std::ios::ate);
 		const auto size = input.tellg();
-		if (size <= 0 || size > 64 * 1024 * 1024)
+		if (size <= 0)
 			return {};
+		if (size > 64 * 1024 * 1024)
+			throw std::runtime_error("Image is over 64 MB and its path has non-ASCII characters, so its metadata was not read");
 		bytes.resize(static_cast<size_t>(size));
 		input.seekg(0);
 		if (!input.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(size)))
@@ -224,19 +232,7 @@ std::string metadata_caption(const CaptionConfig &config, const std::filesystem:
 		return {};
 	image->readMetadata();
 	Fields fields;
-	std::istringstream mapping(config.metadata);
-	std::string line;
-	while (read_line(mapping, line)) {
-		const auto equals = line.find('=');
-		if (equals == line.npos)
-			continue;
-		auto text = metadata_value(*image, line.substr(equals + 1));
-		if (!text.empty())
-			fields.emplace(metadata_token(std::string_view(line).substr(0, equals)), std::move(text));
-	}
 	for (const auto &field : metadata_fields) {
-		if (fields.count(field.token))
-			continue;
 		for (const auto *tag : field.tags) {
 			if (!tag)
 				break;

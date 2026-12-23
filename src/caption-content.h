@@ -14,7 +14,6 @@ struct CaptionConfig {
 	std::string pattern;
 	std::string format;
 	std::string index;
-	std::string metadata;
 };
 
 struct MetadataField {

@@ -4,9 +4,6 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/common/bootstrap.cmake" NO_POLICY_SCO
 
 project(${_name} VERSION ${_version})
 
-option(ENABLE_FRONTEND_API "Use obs-frontend-api for UI functionality" OFF)
-option(ENABLE_QT "Use Qt functionality" OFF)
-
 include(compilerconfig)
 include(defaults)
 include(helpers)
@@ -17,24 +14,6 @@ if(NOT TARGET OBS::libobs)
   find_package(libobs REQUIRED)
 endif()
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::libobs)
-
-if(ENABLE_FRONTEND_API)
-  find_package(obs-frontend-api REQUIRED)
-  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::obs-frontend-api)
-endif()
-
-if(ENABLE_QT)
-  find_package(Qt6 REQUIRED COMPONENTS Widgets Core)
-  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE Qt6::Core Qt6::Widgets)
-  target_compile_options(
-    ${CMAKE_PROJECT_NAME}
-    PRIVATE "$<$<COMPILE_LANG_AND_ID:C,Clang>:-Wno-quoted-include-in-framework-header;-Wno-comma>"
-  )
-  set_target_properties(
-    ${CMAKE_PROJECT_NAME}
-    PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON
-  )
-endif()
 
 find_package(exiv2 CONFIG REQUIRED)
 if(exiv2_VERSION VERSION_LESS 0.28)
@@ -52,3 +31,10 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE PCRE2_CODE_UNIT_WIDTH=8
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c src/slideshow-caption.cpp src/caption-content.cpp)
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
+
+enable_testing()
+add_executable(caption-content-test tests/caption-content-test.cpp src/caption-content.cpp)
+target_include_directories(caption-content-test PRIVATE src)
+target_link_libraries(caption-content-test PRIVATE Exiv2::exiv2lib PCRE2::8BIT)
+target_compile_definitions(caption-content-test PRIVATE PCRE2_CODE_UNIT_WIDTH=8)
+add_test(NAME caption-content COMMAND caption-content-test)

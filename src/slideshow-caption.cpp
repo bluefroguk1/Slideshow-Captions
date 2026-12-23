@@ -49,11 +49,18 @@ struct Options {
 using Source = std::unique_ptr<obs_source_t, decltype(&obs_source_release)>;
 using SceneItem = std::unique_ptr<obs_sceneitem_t, decltype(&obs_sceneitem_release)>;
 using Data = std::unique_ptr<obs_data_t, decltype(&obs_data_release)>;
+using DataArray = std::unique_ptr<obs_data_array_t, decltype(&obs_data_array_release)>;
 
 struct SwipeLimits {
 	float left = 0.0f;
 	float right = 1.0f;
 	bool bounded = false;
+};
+
+// Identifies a scene item across restarts.
+struct ItemKey {
+	std::string scene;
+	int64_t id;
 };
 
 struct Job {
@@ -115,12 +122,15 @@ struct Filter {
 	uint64_t revision = 0;
 	std::optional<Job> job;
 	std::optional<Reading> reading;
+	// Items hidden by a transition, stored on save so a restart can show them again.
+	std::vector<ItemKey> hidden_keys;
 
 	// Tick and filter removal serialize transition state. Render uses the atomic state.
 	std::recursive_mutex animation;
 	Options current;
 	Stage stage = Stage::Idle;
 	std::vector<SceneItem> hidden;
+	std::vector<ItemKey> recover;
 	std::optional<std::string> preview_original;
 	std::optional<std::string> latest_caption;
 	std::string pending_caption;
@@ -128,7 +138,6 @@ struct Filter {
 	std::atomic<Visual> visual{Visual::Cut};
 	// Tick selects the item. Render reads its current matrices after OBS lays out the text.
 	std::shared_ptr<obs_sceneitem_t> swipe_item;
-	std::atomic<bool> incoming{false};
 	std::atomic<bool> capture_requested{false};
 	std::atomic<bool> capture_ready{false};
 	std::atomic<float> blend_progress{-1.0f};
@@ -306,12 +315,47 @@ bool set_visibility(obs_sceneitem_t *item, bool show, uint32_t matched_ms)
 
 void restore_visibility(Filter &filter)
 {
+	if (filter.hidden.empty())
+		return;
 	for (auto &item : filter.hidden) {
 		if (obs_sceneitem_get_scene(item.get()))
 			set_visibility(item.get(), true, filter.matched_show_ms);
 	}
 	filter.hidden.clear();
 	filter.matched_show_ms = 0;
+	std::lock_guard lock(filter.mailbox);
+	filter.hidden_keys.clear();
+}
+
+// Shows items that were saved while a transition had them hidden.
+void recover_visibility(Filter &filter, obs_source_t *parent)
+{
+	// OBS sets the main output only after the whole scene collection has loaded.
+	if (filter.recover.empty() || !Source(obs_get_output_source(0), obs_source_release))
+		return;
+	for (const auto &key : std::exchange(filter.recover, {})) {
+		Source scene(obs_get_source_by_uuid(key.scene.c_str()), obs_source_release);
+		struct Search {
+			obs_source_t *text;
+			int64_t id;
+			SceneItem item;
+		} search{parent, key.id, {nullptr, obs_sceneitem_release}};
+		obs_scene_enum_items(obs_group_or_scene_from_source(scene.get()),
+				     [](obs_scene_t *, obs_sceneitem_t *item, void *opaque) {
+					     auto &search = *static_cast<Search *>(opaque);
+					     if (obs_sceneitem_get_id(item) != search.id ||
+						 obs_sceneitem_get_source(item) != search.text)
+						     return true;
+					     obs_sceneitem_addref(item);
+					     search.item.reset(item);
+					     return false;
+				     },
+				     &search);
+		if (search.item)
+			obs_sceneitem_set_visible(search.item.get(), true);
+	}
+	std::lock_guard lock(filter.mailbox);
+	filter.hidden_keys.clear();
 }
 
 void stop_animation(Filter &filter)
@@ -330,7 +374,6 @@ void swap_caption(Filter &filter, obs_source_t *parent)
 	write_text(parent, filter.pending_caption);
 	filter.stage = filter.hidden.empty() ? Stage::Showing : Stage::Swapping;
 	filter.elapsed = 0;
-	filter.incoming = true;
 	filter.opacity = filter.visual.load() != Visual::Cut && filter.in > 0.0f ? 0.0f : 1.0f;
 }
 
@@ -339,7 +382,6 @@ void animate(Filter &filter, obs_source_t *parent, std::string caption)
 	filter.pending_caption = std::move(caption);
 	filter.elapsed = 0;
 	filter.fade_start = filter.opacity.load();
-	filter.incoming = false;
 	filter.out = filter.in = 0.0f;
 	Visual slideshow_style = Visual::Cut;
 	uint32_t slideshow_ms = 0;
@@ -398,6 +440,11 @@ void animate(Filter &filter, obs_source_t *parent, std::string caption)
 			if (set_visibility(scene_item, false, hide_ms)) {
 				filter.out = std::max(filter.out, transition_seconds(scene_item, false, hide_ms));
 				filter.in = std::max(filter.in, transition_seconds(scene_item, true, show_ms));
+				auto *scene = obs_scene_get_source(obs_sceneitem_get_scene(scene_item));
+				{
+					std::lock_guard lock(filter.mailbox);
+					filter.hidden_keys.push_back({obs_source_get_uuid(scene), obs_sceneitem_get_id(scene_item)});
+				}
 				filter.hidden.push_back(std::move(item));
 			}
 		}
@@ -427,7 +474,6 @@ void update(void *opaque, obs_data_t *settings)
 	options.caption.pattern = obs_data_get_string(settings, "regex");
 	options.caption.format = obs_data_get_string(settings, "format");
 	options.caption.index = obs_data_get_string(settings, "index");
-	options.caption.metadata = obs_data_get_string(settings, "metadata");
 	options.transition = static_cast<Transition>(obs_data_get_int(settings, "transition"));
 	options.match_duration = obs_data_get_bool(settings, "match_duration");
 	filter.swipe_text_box = obs_data_get_bool(settings, "swipe_text_box");
@@ -436,7 +482,7 @@ void update(void *opaque, obs_data_t *settings)
 	std::lock_guard lock(filter.mailbox);
 	const auto caption_fields = [](const CaptionConfig &caption) {
 		return std::tie(caption.mode, caption.filename_part, caption.separator, caption.pattern, caption.format,
-				caption.index, caption.metadata);
+				caption.index);
 	};
 	const bool caption_changed = caption_fields(filter.options.caption) != caption_fields(options.caption);
 	const bool slideshow_changed = filter.options.slideshow != options.slideshow;
@@ -454,6 +500,8 @@ void tick(void *opaque, float seconds)
 	auto &filter = *static_cast<Filter *>(opaque);
 	std::lock_guard lock_animation(filter.animation);
 	auto parent = text_parent(filter);
+	if (parent)
+		recover_visibility(filter, parent.get());
 	if (!parent || !obs_source_enabled(filter.source)) {
 		stop_animation(filter);
 		if (filter.preview_original)
@@ -504,6 +552,9 @@ void tick(void *opaque, float seconds)
 		if (had_slideshow)
 			write_text(parent.get(), "");
 		filter.needs_initial_caption = true;
+	}
+	// Keep looking: the slideshow may load after this filter, or return through Undo.
+	if (!filter.slideshow && !filter.linked_uuid.empty()) {
 		Source source(obs_get_source_by_uuid(filter.linked_uuid.c_str()), obs_source_release);
 		if (source && is_slideshow(source.get()) && !obs_source_removed(source.get())) {
 			filter.slideshow = std::move(source);
@@ -583,18 +634,6 @@ void tick(void *opaque, float seconds)
 			}
 		}
 	}
-	if (filter.swipe_text_box && filter.visual.load() == Visual::Swipe &&
-	    (filter.stage == Stage::Hiding || filter.stage == Stage::Showing))
-		select_swipe_item(filter, parent.get());
-}
-
-void set_draw_parameters(gs_effect_t *effect, Visual style, float opacity, bool incoming, SwipeLimits limits)
-{
-	gs_effect_set_int(gs_effect_get_param_by_name(effect, "style"), static_cast<int>(style));
-	gs_effect_set_float(gs_effect_get_param_by_name(effect, "opacity"), opacity);
-	gs_effect_set_bool(gs_effect_get_param_by_name(effect, "incoming"), incoming);
-	gs_effect_set_float(gs_effect_get_param_by_name(effect, "swipe_left"), limits.left);
-	gs_effect_set_float(gs_effect_get_param_by_name(effect, "swipe_right"), limits.right);
 }
 
 void render_capture(Filter &filter, uint32_t width, uint32_t height)
@@ -616,7 +655,7 @@ void render_capture(Filter &filter, uint32_t width, uint32_t height)
 	auto *effect = filter.effect;
 	const bool captured = obs_source_process_filter_begin(filter.source, GS_RGBA, OBS_NO_DIRECT_RENDERING);
 	if (captured) {
-		set_draw_parameters(effect, Visual::Cut, 1.0f, false, {});
+		gs_effect_set_float(gs_effect_get_param_by_name(effect, "opacity"), 1.0f);
 		obs_source_process_filter_end(filter.source, effect, 0, 0);
 	}
 	gs_blend_state_pop();
@@ -633,7 +672,7 @@ void render_capture(Filter &filter, uint32_t width, uint32_t height)
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 	const bool srgb = gs_framebuffer_srgb_enabled();
 	gs_enable_framebuffer_srgb(true);
-	set_draw_parameters(effect, Visual::Cut, 1.0f, false, {});
+	gs_effect_set_float(gs_effect_get_param_by_name(effect, "opacity"), 1.0f);
 	gs_effect_set_texture_srgb(gs_effect_get_param_by_name(effect, "image"), texture);
 	while (gs_effect_loop(effect, "Draw"))
 		gs_draw_sprite(texture, 0, 0, 0);
@@ -707,9 +746,7 @@ void render(void *opaque, gs_effect_t *)
 	}
 	if (!obs_source_process_filter_begin(filter.source, GS_RGBA, OBS_NO_DIRECT_RENDERING))
 		return;
-	const auto style = filter.visual.load();
-	set_draw_parameters(filter.effect, style, opacity, filter.incoming.load(),
-			    style == Visual::Swipe ? swipe_limits(filter) : SwipeLimits{});
+	gs_effect_set_float(gs_effect_get_param_by_name(filter.effect, "opacity"), opacity);
 	gs_blend_state_push();
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 	obs_source_process_filter_end(filter.source, filter.effect, 0, 0);
@@ -726,6 +763,12 @@ void *create(obs_data_t *settings, obs_source_t *source)
 	try {
 		auto filter = std::make_unique<Filter>(source);
 		update(filter.get(), settings);
+		DataArray items(obs_data_get_array(settings, "hidden_items"), obs_data_array_release);
+		for (size_t i = 0; i < obs_data_array_count(items.get()); ++i) {
+			Data item(obs_data_array_item(items.get(), i), obs_data_release);
+			filter->recover.push_back({obs_data_get_string(item.get(), "scene"), obs_data_get_int(item.get(), "id")});
+		}
+		filter->hidden_keys = filter->recover;
 		char *path = obs_module_file("caption-fade.effect");
 		obs_enter_graphics();
 		if (path)
@@ -771,6 +814,25 @@ void remove_filter(void *opaque, obs_source_t *parent)
 		filter.preview_original.reset();
 	}
 	stop_animation(filter);
+}
+
+void save(void *opaque, obs_data_t *settings)
+{
+	if (!opaque)
+		return;
+	auto &filter = *static_cast<Filter *>(opaque);
+	DataArray items(obs_data_array_create(), obs_data_array_release);
+	{
+		// OBS holds its source list lock here, so taking the animation lock could deadlock with tick.
+		std::lock_guard lock(filter.mailbox);
+		for (const auto &key : filter.hidden_keys) {
+			Data item(obs_data_create(), obs_data_release);
+			obs_data_set_string(item.get(), "scene", key.scene.c_str());
+			obs_data_set_int(item.get(), "id", key.id);
+			obs_data_array_push_back(items.get(), item.get());
+		}
+	}
+	obs_data_set_array(settings, "hidden_items", items.get());
 }
 
 void defaults(obs_data_t *settings)
@@ -875,6 +937,7 @@ extern "C" void register_slideshow_caption(void)
 	info.get_defaults = defaults;
 	info.get_properties = properties;
 	info.update = update;
+	info.save = save;
 	info.video_tick = tick;
 	info.video_render = render;
 	info.filter_remove = remove_filter;

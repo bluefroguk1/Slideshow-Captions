@@ -119,7 +119,8 @@ harbour.jpg	Fishing boats at the harbour
 
 Choose this file in **Shared text file**. If your images are in sub-folders,
 use the path relative to the text file, e.g. `summer/sunrise.jpg`. A matching
-relative path wins over a bare filename.
+relative path wins over a bare filename. Letter case is ignored for A to Z, `\`
+works as well as `/`, and if an image is listed twice the first line is used.
 
 ### Embedded metadata
 

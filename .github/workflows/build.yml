@@ -33,6 +33,10 @@ jobs:
           cmake --build --preset windows-x64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Test
+        shell: pwsh
+        run: ctest --test-dir build_x64 -C RelWithDebInfo --output-on-failure --no-tests=error
+
       - name: Stage the plugin
         shell: pwsh
         run: |
@@ -47,6 +51,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content buildspec.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw "Tag $env:GITHUB_REF_NAME does not match buildspec.json version $version" }
           $out = "$env:RUNNER_TEMP/out"
           New-Item -ItemType Directory $out | Out-Null
           Compress-Archive -Path "$env:RUNNER_TEMP/stage/slideshow-caption" -DestinationPath "$out/slideshow-captions-$version-windows-x64.zip"
