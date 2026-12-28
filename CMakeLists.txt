@@ -32,6 +32,10 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c src/slideshow-cap
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
 
+# OBS takes the name and version shown in its Plugin Manager from this file.
+configure_file(cmake/manifest.json.in "${CMAKE_CURRENT_BINARY_DIR}/manifest.json" @ONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/manifest.json" DESTINATION "${CMAKE_PROJECT_NAME}/data")
+
 enable_testing()
 add_executable(caption-content-test tests/caption-content-test.cpp src/caption-content.cpp)
 target_include_directories(caption-content-test PRIVATE src)
