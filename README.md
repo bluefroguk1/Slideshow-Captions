@@ -104,7 +104,9 @@ name, the whole filename is used.
 
 Put a text file with the same name next to the image: `photo.txt` for
 `photo.jpg`. Its contents become the caption, and multiple lines are kept.
-Save it as UTF-8.
+Save it as UTF-8. It must be a real file: symbolic links are ignored.
+
+Captions from any source are cut off at 8 KB.
 
 ### Shared text file
 

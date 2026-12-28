@@ -169,17 +169,29 @@ function(_check_dependencies)
 
     if(NOT EXISTS "${dependencies_dir}/${file}")
       message(STATUS "Downloading ${url}")
-      file(DOWNLOAD "${url}" "${dependencies_dir}/${file}" STATUS download_status EXPECTED_HASH SHA256=${hash})
+      # No EXPECTED_HASH here: CMake stops on a mismatch and leaves the bad file behind.
+      file(DOWNLOAD "${url}" "${dependencies_dir}/${file}" STATUS download_status)
 
       list(GET download_status 0 error_code)
       list(GET download_status 1 error_message)
       if(error_code GREATER 0)
         message(STATUS "Downloading ${url} - Failure")
-        message(FATAL_ERROR "Unable to download ${url}, failed with error: ${error_message}")
         file(REMOVE "${dependencies_dir}/${file}")
+        message(FATAL_ERROR "Unable to download ${url}, failed with error: ${error_message}")
       else()
         message(STATUS "Downloading ${url} - done")
       endif()
+    endif()
+
+    # Checked on every run, so an archive left over from an earlier run is never trusted.
+    file(SHA256 "${dependencies_dir}/${file}" actual_hash)
+    if(NOT actual_hash STREQUAL "${hash}")
+      file(REMOVE "${dependencies_dir}/${file}")
+      message(
+        FATAL_ERROR
+        "Hash mismatch for ${file}: expected ${hash}, got ${actual_hash}. "
+        "The file was deleted; configure again to download it."
+      )
     endif()
 
     if(NOT OBS_DEPENDENCY_${dependency}_${arch}_HASH STREQUAL ${hash})

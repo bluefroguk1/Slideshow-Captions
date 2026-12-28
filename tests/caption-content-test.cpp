@@ -65,6 +65,18 @@ void test_sidecar(const std::filesystem::path &folder)
 	write(folder / "photo.txt", "\xEF\xBB\xBFLine one\r\nLine two\r\n");
 	expect("sidecar", resolve_caption(config, folder / "photo.jpg"), "Line one\nLine two");
 	expect("sidecar missing", resolve_caption(config, folder / "other.jpg"), "");
+
+	write(folder / "long.txt", std::string(200000, 'a'));
+	expect("long sidecar is cut off", resolve_caption(config, folder / "long.jpg"), std::string(8192, 'a'));
+	// The limit falls inside the two-byte character, so all of it is dropped.
+	write(folder / "accent.txt", std::string(8191, 'a') + "\xC3\xA9");
+	expect("cut keeps UTF-8 whole", resolve_caption(config, folder / "accent.jpg"), std::string(8191, 'a'));
+
+	// Creating links needs extra rights on some Windows machines, so skip if refused.
+	std::error_code error;
+	std::filesystem::create_symlink(folder / "photo.txt", folder / "linked.txt", error);
+	if (!error)
+		expect("linked sidecar is ignored", resolve_caption(config, folder / "linked.jpg"), "");
 }
 
 void test_index(const std::filesystem::path &folder)
@@ -77,6 +89,10 @@ void test_index(const std::filesystem::path &folder)
 	expect("index relative path wins", resolve_caption(config, folder / "summer" / "boat.jpg"), "Summer boat");
 	expect("index bare filename", resolve_caption(config, folder / "winter" / "boat.jpg"), "Any boat");
 	expect("index not listed", resolve_caption(config, folder / "other.jpg"), "");
+
+	write(folder / "captions.txt", "big.jpg\t" + std::string(200000, 'b') + "\nnext.jpg\tStill found\n");
+	expect("long index line is cut off", resolve_caption(config, folder / "big.jpg"), std::string(8192, 'b'));
+	expect("line after a long one", resolve_caption(config, folder / "next.jpg"), "Still found");
 }
 
 void test_metadata(const std::filesystem::path &folder)

@@ -48,9 +48,30 @@ std::string format_caption(std::string_view pattern, const Fields &fields, bool 
 	return result;
 }
 
+// Caption files can come from other people, so limit what reaches memory and the Text source.
+constexpr size_t max_line_bytes = 64 * 1024;
+constexpr size_t max_caption_bytes = 8 * 1024;
+
+// Like std::getline, but the part of a line beyond max_line_bytes is discarded.
 bool read_line(std::istream &input, std::string &line)
 {
-	if (!std::getline(input, line))
+	line.clear();
+	if (!input.good())
+		return false;
+	bool extracted = false;
+	for (;;) {
+		const auto ch = input.rdbuf()->sbumpc();
+		if (ch == std::char_traits<char>::eof()) {
+			input.setstate(std::ios::eofbit);
+			break;
+		}
+		extracted = true;
+		if (ch == '\n')
+			break;
+		if (line.size() < max_line_bytes)
+			line += static_cast<char>(ch);
+	}
+	if (!extracted)
 		return false;
 	if (!line.empty() && line.back() == '\r')
 		line.pop_back();
@@ -66,7 +87,12 @@ void strip_bom(std::string &line)
 std::string sidecar_caption(std::filesystem::path path)
 {
 	const auto filename = path.filename().u8string();
-	std::ifstream input(path.replace_extension(".txt"), std::ios::binary);
+	path.replace_extension(".txt");
+	// A link from a downloaded image pack could put any file on this computer on screen.
+	std::error_code error;
+	if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error)))
+		return {};
+	std::ifstream input(path, std::ios::binary);
 	std::string line, result;
 	if (!read_line(input, line))
 		return {};
@@ -77,7 +103,7 @@ std::string sidecar_caption(std::filesystem::path path)
 		if (!input.eof())
 			result += '\n';
 	}
-	while (read_line(input, line)) {
+	while (result.size() <= max_caption_bytes && read_line(input, line)) {
 		result += line;
 		if (!input.eof())
 			result += '\n';
@@ -249,9 +275,7 @@ std::string metadata_caption(const CaptionConfig &config, const std::filesystem:
 	return fields.empty() ? std::string{} : format_caption(config.format, fields, true);
 }
 
-} // namespace
-
-std::string resolve_caption(const CaptionConfig &config, const std::filesystem::path &image)
+std::string uncapped_caption(const CaptionConfig &config, const std::filesystem::path &image)
 {
 	if (image.empty())
 		return {};
@@ -277,4 +301,19 @@ std::string resolve_caption(const CaptionConfig &config, const std::filesystem::
 		return metadata_caption(config, image);
 	}
 	return {};
+}
+
+} // namespace
+
+std::string resolve_caption(const CaptionConfig &config, const std::filesystem::path &image)
+{
+	auto caption = uncapped_caption(config, image);
+	if (caption.size() > max_caption_bytes) {
+		// Do not cut a UTF-8 character in half.
+		auto end = max_caption_bytes;
+		while (end > 0 && (static_cast<unsigned char>(caption[end]) & 0xC0) == 0x80)
+			--end;
+		caption.resize(end);
+	}
+	return caption;
 }
