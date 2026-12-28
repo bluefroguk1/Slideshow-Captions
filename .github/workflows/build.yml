@@ -43,7 +43,7 @@ jobs:
           cmake --install build_x64 --config RelWithDebInfo --prefix "$env:RUNNER_TEMP/stage"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $plugin = "$env:RUNNER_TEMP/stage/slideshow-caption"
-          foreach ($file in @('slideshow-caption.dll', 'data/caption-fade.effect', 'data/locale/en-US.ini')) {
+          foreach ($file in @('slideshow-caption.dll', 'data/caption-fade.effect', 'data/locale/en-US.ini', 'data/manifest.json')) {
             if (!(Test-Path -LiteralPath "$plugin/$file" -PathType Leaf)) { throw "Missing packaged file $file" }
           }
 
