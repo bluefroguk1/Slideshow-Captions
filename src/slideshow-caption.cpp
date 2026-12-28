@@ -3,6 +3,7 @@
 #include <obs-module.h>
 #include <graphics/matrix4.h>
 #include <util/bmem.h>
+#include <util/platform.h>
 
 #include <algorithm>
 #include <atomic>
@@ -126,6 +127,7 @@ struct Filter {
 	std::optional<Reading> reading;
 	// Items hidden by a transition, stored on save so a restart can show them again.
 	std::vector<ItemKey> hidden_keys;
+	uint64_t saved_at = 0;
 
 	// Tick and filter removal serialize transition state. Render uses the atomic state.
 	std::recursive_mutex animation;
@@ -463,16 +465,23 @@ void animate(Filter &filter, obs_source_t *parent, std::string caption)
 			const bool show = obs_sceneitem_get_transition(scene_item, true) != nullptr;
 			if ((!hide && !show) || !obs_sceneitem_get_scene(scene_item))
 				continue;
-			if (set_visibility(scene_item, false, hide_ms)) {
-				filter.out = std::max(filter.out, transition_seconds(scene_item, false, hide_ms));
-				filter.in = std::max(filter.in, transition_seconds(scene_item, true, show_ms));
-				auto *scene = obs_scene_get_source(obs_sceneitem_get_scene(scene_item));
-				{
-					std::lock_guard lock(filter.mailbox);
-					filter.hidden_keys.push_back({obs_source_get_uuid(scene), obs_sceneitem_get_id(scene_item)});
-				}
-				filter.hidden.push_back(std::move(item));
+			auto *scene = obs_scene_get_source(obs_sceneitem_get_scene(scene_item));
+			{
+				std::lock_guard lock(filter.mailbox);
+				// OBS saves filters before scenes, so an item hidden in between would be saved without its key.
+				// shortcut: assumes scenes are saved within a second, a save-finished signal would be exact.
+				if (filter.saved_at && os_gettime_ns() - filter.saved_at < 1000000000ULL)
+					break;
+				filter.hidden_keys.push_back({obs_source_get_uuid(scene), obs_sceneitem_get_id(scene_item)});
 			}
+			if (!set_visibility(scene_item, false, hide_ms)) {
+				std::lock_guard lock(filter.mailbox);
+				filter.hidden_keys.pop_back();
+				continue;
+			}
+			filter.out = std::max(filter.out, transition_seconds(scene_item, false, hide_ms));
+			filter.in = std::max(filter.in, transition_seconds(scene_item, true, show_ms));
+			filter.hidden.push_back(std::move(item));
 		}
 		filter.matched_show_ms = show_ms;
 		if (filter.hidden.empty())
@@ -850,6 +859,7 @@ void save(void *opaque, obs_data_t *settings)
 	{
 		// OBS holds its source list lock here, so taking the animation lock could deadlock with tick.
 		std::lock_guard lock(filter.mailbox);
+		filter.saved_at = os_gettime_ns();
 		for (const auto &key : filter.hidden_keys) {
 			Data item(obs_data_create(), obs_data_release);
 			obs_data_set_string(item.get(), "scene", key.scene.c_str());
